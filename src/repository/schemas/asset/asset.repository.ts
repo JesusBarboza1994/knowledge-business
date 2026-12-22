@@ -2,11 +2,13 @@ import { Injectable } from '@nestjs/common'
 import { InjectModel } from '@nestjs/mongoose'
 import { Model, Types } from 'mongoose'
 import { Asset, AssetDocument } from './asset.schema'
-import { ContentStatus } from '@/commons/enums'
+import { ContentStatus, Sensitivity } from '@/commons/enums'
 
 export interface ListAssetsOptions {
   area?: string
   limit?: number
+  /** When set, confidential assets are only listed if this user is one of their viewers. */
+  viewer?: string
 }
 
 @Injectable()
@@ -88,12 +90,18 @@ export class AssetRepository {
   /** Matches on both fields: `areas` is empty on records predating it, `area` is the origin. */
   async list(tenant: string, areas: string[], options: ListAssetsOptions = {}): Promise<AssetDocument[]> {
     const scope = options.area ? [options.area] : areas
+    const filter: Record<string, unknown> = {
+      tenant,
+      status: ContentStatus.ACTIVE,
+      $or: [{ area: { $in: scope } }, { areas: { $in: scope } }],
+    }
+    if (options.viewer && Types.ObjectId.isValid(options.viewer)) {
+      filter.$and = [
+        { $or: [{ sensitivity: { $ne: Sensitivity.CONFIDENTIAL } }, { viewers: new Types.ObjectId(options.viewer) }] },
+      ]
+    }
     return this.model
-      .find({
-        tenant,
-        status: ContentStatus.ACTIVE,
-        $or: [{ area: { $in: scope } }, { areas: { $in: scope } }],
-      })
+      .find(filter)
       .sort({ created_at: -1 })
       .limit(options.limit ?? 100)
       .exec()
@@ -117,6 +125,15 @@ export class AssetRepository {
         { _id: new Types.ObjectId(id), tenant },
         { sensitivity, $addToSet: { visible_to: { $each: visibleTo } } },
       )
+      .exec()
+  }
+
+  /** Individual readers only ever accumulate, like sensitivity — see Asset.viewers. */
+  async addViewers(tenant: string, ids: string[], viewers: Types.ObjectId[]): Promise<void> {
+    const objectIds = ids.filter((id) => Types.ObjectId.isValid(id)).map((id) => new Types.ObjectId(id))
+    if (objectIds.length === 0 || viewers.length === 0) return
+    await this.model
+      .updateMany({ tenant, _id: { $in: objectIds } }, { $addToSet: { viewers: { $each: viewers } } })
       .exec()
   }
 
