@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common'
 import { McpTool, ToolDefinition } from '../tool.interface'
 import { UserProfile } from '../user-profile.type'
-import { BatchCreateNoteData, KnowledgeService } from '@/modules/knowledge/services/knowledge.service'
+import { BatchCreateNoteData, KnowledgeService, ShareInput } from '@/modules/knowledge/services/knowledge.service'
 import { EditOperation } from '@/modules/knowledge/services/note-edit.util'
 import { LinkDirection, NoteKind } from '@/commons/enums'
 import { NoteDocument } from '@/repository/schemas/note/note.schema'
@@ -113,6 +113,7 @@ export class KbTool implements McpTool {
           parent?: string
           sensitivity?: string
           visible_to?: string[]
+          shared_with?: ShareInput[]
         }) => toSummary(await this.knowledgeService.create(data, user)),
       },
       {
@@ -146,6 +147,7 @@ export class KbTool implements McpTool {
           parent?: string | null
           sensitivity?: string
           visible_to?: string[]
+          shared_with?: ShareInput[]
         }) => toSummary(await this.knowledgeService.update(id, patch, base_version, user)),
       },
       {

@@ -17,11 +17,30 @@ export enum UserRole {
   SUPERADMIN = 'superadmin',
 }
 
-/** Visibility of a note beyond its own area. */
+/**
+ * Visibility of a note.
+ * PUBLIC_ORG — every member of the tenant can read it; the area's members edit it per their access.
+ * INTERNAL_AREA — the area's members, plus the areas listed in `visible_to`.
+ * CONFIDENTIAL — area membership grants nothing: only the creator (`created_by`), the users in
+ *                `shared_with` and tenant admins can reach it.
+ */
 export enum Sensitivity {
   PUBLIC_ORG = 'public_org',
   INTERNAL_AREA = 'internal_area',
   CONFIDENTIAL = 'confidential',
+}
+
+/** Access a note grants to one specific user through `shared_with`, regardless of their areas. */
+export enum ShareAccess {
+  READ = 'read',
+  WRITE = 'write',
+}
+
+/** Lifecycle of a request to be granted access to a note. */
+export enum AccessRequestStatus {
+  PENDING = 'pending',
+  APPROVED = 'approved',
+  REJECTED = 'rejected',
 }
 
 /**

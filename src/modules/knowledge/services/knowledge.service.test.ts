@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Types } from 'mongoose'
-import { AreaAccess, Sensitivity, UserRole } from '@/commons/enums'
+import { AreaAccess, Sensitivity, ShareAccess, UserRole, UserStatus } from '@/commons/enums'
 import { NoteDocument } from '@/repository/schemas/note/note.schema'
 import { UserProfile } from '@/tools/user-profile.type'
 import { KnowledgeService } from './knowledge.service'
 import { ParserService } from './parser.service'
+import { PermissionService } from './permission.service'
 
 function note(overrides: Partial<NoteDocument>): NoteDocument {
   return {
@@ -23,6 +24,15 @@ function note(overrides: Partial<NoteDocument>): NoteDocument {
     version: 1,
     ...overrides,
   } as NoteDocument
+}
+
+/** Authorship lookups resolve to nobody unless a spec says otherwise. */
+function userRepositoryStub(users: Array<{ _id: Types.ObjectId; name?: string; email: string; status?: string }> = []) {
+  return {
+    findByIds: vi.fn().mockResolvedValue(users),
+    findByEmail: vi.fn(async (_tenant: string, email: string) => users.find((u) => u.email === email) ?? null),
+    searchActive: vi.fn().mockResolvedValue(users),
+  }
 }
 
 /** Asset usage tracking is a side effect of every write; these specs only assert the note layer. */
@@ -60,6 +70,7 @@ function build(options: {
     nameIndexService as never,
     {} as never,
     assetService as never,
+    userRepositoryStub() as never,
   )
   return { service, noteRepository, permissionService, nameIndexService, assetService }
 }
@@ -210,11 +221,12 @@ describe('KnowledgeService archiving', () => {
       noteRepository as never,
       {} as never,
       {} as never,
-      { canManage: () => true, canEdit: () => true } as never,
+      { canDelete: () => true, canEdit: () => true } as never,
       {} as never,
       nameIndexService as never,
       {} as never,
       assetServiceStub() as never,
+      userRepositoryStub() as never,
     )
 
     const result = await service.delete(target._id.toString(), 3, user)
@@ -238,11 +250,12 @@ describe('KnowledgeService archiving', () => {
       noteRepository as never,
       {} as never,
       {} as never,
-      { canManage: () => true, canEdit: () => false } as never,
+      { canDelete: () => true, canEdit: () => false } as never,
       {} as never,
       {} as never,
       {} as never,
       assetServiceStub() as never,
+      userRepositoryStub() as never,
     )
 
     await expect(service.delete(target._id.toString(), 1, user)).rejects.toThrow(/finance/)
@@ -279,6 +292,7 @@ describe('KnowledgeService batch creation', () => {
       nameIndexService as never,
       {} as never,
       assetServiceStub() as never,
+      userRepositoryStub() as never,
     )
 
     const result = await service.createBatch(
@@ -318,6 +332,7 @@ describe('KnowledgeService move', () => {
     source?: Partial<NoteDocument>
     canEdit?: boolean
     canWriteTo?: boolean
+    canAdminister?: boolean
     targetArea?: unknown
   }) {
     const source = note({ area: 'develop', version: 1, ...options.source })
@@ -336,16 +351,18 @@ describe('KnowledgeService move', () => {
     const permissionService = {
       canEdit: vi.fn().mockReturnValue(options.canEdit ?? true),
       canWriteTo: vi.fn().mockReturnValue(options.canWriteTo ?? true),
+      canAdminister: vi.fn().mockReturnValue(options.canAdminister ?? true),
     }
     const service = new KnowledgeService(
       noteRepository as never,
       noteVersionRepository as never,
       areaRepository as never,
       permissionService as never,
+      new ParserService(),
       {} as never,
       {} as never,
-      {} as never,
-      {} as never,
+      assetServiceStub() as never,
+      userRepositoryStub() as never,
     )
     return { service, source, noteRepository, noteVersionRepository, permissionService }
   }
@@ -431,6 +448,8 @@ describe('KnowledgeService main notes', () => {
       accessTo: vi.fn().mockReturnValue(AreaAccess.WRITE),
       canEdit: vi.fn().mockReturnValue(true),
       canManage: vi.fn().mockReturnValue(true),
+      canDelete: vi.fn().mockReturnValue(true),
+      canAdminister: vi.fn().mockReturnValue(true),
       canView: vi.fn().mockReturnValue(true),
     }
     const nameIndexService = {
@@ -451,6 +470,7 @@ describe('KnowledgeService main notes', () => {
       nameIndexService as never,
       {} as never,
       assetService as never,
+      userRepositoryStub() as never,
     )
     return { service, noteRepository, areaRepository }
   }
@@ -568,5 +588,180 @@ describe('KnowledgeService main notes', () => {
     const record = noteRepository.create.mock.calls[0][0] as { kind: string; unresolved: unknown[] }
     expect(record.kind).toBe('main')
     expect(record.unresolved).toHaveLength(1)
+  })
+})
+
+describe('KnowledgeService confidencialidad y compartir', () => {
+  const owner: UserProfile = { ...user, id: new Types.ObjectId().toString() }
+  const colleague = { _id: new Types.ObjectId(), name: 'Ana Pérez', email: 'ana@mente2.com', status: UserStatus.ACTIVE }
+  const writer: UserProfile = {
+    ...user,
+    id: colleague._id.toString(),
+    email: colleague.email,
+    memberships: [],
+  }
+
+  function buildForAccess(existing: NoteDocument, users = [colleague]) {
+    const noteRepository = {
+      findById: vi.fn().mockResolvedValue(existing),
+      findBySlug: vi.fn().mockResolvedValue(null),
+      findDanglings: vi.fn().mockResolvedValue([]),
+      create: vi.fn().mockImplementation(async (record: Partial<NoteDocument>) => note(record)),
+      update: vi
+        .fn()
+        .mockImplementation(async (_tenant: string, _id: string, data: Partial<NoteDocument>) =>
+          note({ ...existing, ...data }),
+        ),
+      findBySlugOrAlias: vi.fn().mockResolvedValue(existing),
+      findByIds: vi.fn().mockResolvedValue([]),
+    }
+    const noteVersionRepository = {
+      append: vi.fn().mockResolvedValue(undefined),
+      findByNoteId: vi.fn().mockResolvedValue([]),
+    }
+    const areaRepository = {
+      findByKey: vi.fn().mockResolvedValue({ key: 'develop', default_sensitivity: Sensitivity.INTERNAL_AREA }),
+    }
+    const nameIndexService = { resolveSlug: vi.fn(), addNote: vi.fn(), updateNote: vi.fn() }
+    const userRepository = userRepositoryStub(users)
+    const service = new KnowledgeService(
+      noteRepository as never,
+      noteVersionRepository as never,
+      areaRepository as never,
+      new PermissionService(),
+      new ParserService(),
+      nameIndexService as never,
+      {} as never,
+      assetServiceStub() as never,
+      userRepository as never,
+    )
+    return { service, noteRepository, noteVersionRepository, userRepository }
+  }
+
+  const confidential = () =>
+    note({
+      sensitivity: Sensitivity.CONFIDENTIAL,
+      created_by: new Types.ObjectId(owner.id),
+      shared_with: [{ user: colleague._id, access: ShareAccess.WRITE }],
+      version: 2,
+    })
+
+  it('registra al creador y resuelve el email del usuario compartido', async () => {
+    const { service, noteRepository } = buildForAccess(note({}))
+
+    await service.create(
+      {
+        area: 'develop',
+        title: 'Plan secreto',
+        body: 'x',
+        sensitivity: Sensitivity.CONFIDENTIAL,
+        shared_with: [{ user: 'ana@mente2.com', access: ShareAccess.READ }],
+      },
+      owner,
+    )
+
+    const record = noteRepository.create.mock.calls[0][0]
+    expect(record.created_by.toString()).toBe(owner.id)
+    expect(record.shared_with).toEqual([{ user: colleague._id, access: ShareAccess.READ }])
+  })
+
+  it('rechaza compartir con un usuario que no existe en la organización', async () => {
+    const { service } = buildForAccess(note({}))
+
+    await expect(
+      service.create(
+        { area: 'develop', title: 'X', body: 'x', shared_with: [{ user: 'nadie@x.com', access: ShareAccess.READ }] },
+        owner,
+      ),
+    ).rejects.toThrow(/nadie@x.com/)
+  })
+
+  it('un colaborador con escritura guarda el cuerpo aunque el editor reenvíe la misma visibilidad', async () => {
+    const existing = confidential()
+    const { service, noteRepository } = buildForAccess(existing)
+
+    await service.update(
+      existing._id.toString(),
+      {
+        body: 'corregido',
+        sensitivity: Sensitivity.CONFIDENTIAL,
+        visible_to: existing.visible_to,
+        shared_with: [{ user: colleague._id.toString(), access: ShareAccess.WRITE }],
+      },
+      2,
+      writer,
+    )
+
+    expect(noteRepository.update).toHaveBeenCalledWith(
+      'mente2',
+      existing._id.toString(),
+      expect.not.objectContaining({ sensitivity: expect.anything(), shared_with: expect.anything() }),
+    )
+  })
+
+  it('un colaborador con escritura no puede cambiar quién accede', async () => {
+    const existing = confidential()
+    const { service } = buildForAccess(existing)
+
+    await expect(
+      service.update(existing._id.toString(), { sensitivity: Sensitivity.PUBLIC_ORG }, 2, writer),
+    ).rejects.toThrow(/owner/)
+    await expect(service.update(existing._id.toString(), { shared_with: [] }, 2, writer)).rejects.toThrow(/owner/)
+  })
+
+  it('el dueño quita accesos y la versión guarda el cambio', async () => {
+    const existing = confidential()
+    const { service, noteRepository, noteVersionRepository } = buildForAccess(existing)
+
+    await service.update(existing._id.toString(), { shared_with: [] }, 2, owner)
+
+    expect(noteRepository.update).toHaveBeenCalledWith(
+      'mente2',
+      existing._id.toString(),
+      expect.objectContaining({ shared_with: [] }),
+    )
+    expect(noteVersionRepository.append).toHaveBeenCalledWith(expect.objectContaining({ shared_with: [] }))
+  })
+
+  it('un miembro con manage en el área no ve una confidencial ajena', async () => {
+    const existing = confidential()
+    const { service } = buildForAccess(existing)
+    const manager: UserProfile = { ...user, memberships: [{ area: 'develop', access: AreaAccess.MANAGE }] }
+
+    await expect(service.get(existing.slug, manager)).rejects.toThrow()
+  })
+
+  it('el creador con solo lectura en el área puede compartir, pero no editar el contenido', async () => {
+    const reader: UserProfile = { ...owner, memberships: [{ area: 'develop', access: AreaAccess.READ }] }
+    const existing = note({ created_by: new Types.ObjectId(reader.id), shared_with: [], version: 2 })
+    const { service, noteRepository } = buildForAccess(existing)
+
+    await service.update(
+      existing._id.toString(),
+      { shared_with: [{ user: colleague._id.toString(), access: ShareAccess.READ }] },
+      2,
+      reader,
+    )
+    expect(noteRepository.update).toHaveBeenCalled()
+    await expect(service.update(existing._id.toString(), { body: 'x' }, 2, reader)).rejects.toThrow()
+  })
+
+  it('el historial muestra el nombre de quien editó, no solo su id', async () => {
+    const existing = confidential()
+    const { service, noteVersionRepository } = buildForAccess(existing)
+    noteVersionRepository.findByNoteId.mockResolvedValue([
+      {
+        version: 2,
+        title: 't',
+        body: 'b',
+        sensitivity: existing.sensitivity,
+        edited_by: colleague._id,
+        shared_with: [],
+      },
+    ])
+
+    const [version] = await service.versions(existing.slug, owner)
+
+    expect(version.edited_by).toEqual({ id: colleague._id.toString(), name: 'Ana Pérez', email: 'ana@mente2.com' })
   })
 })

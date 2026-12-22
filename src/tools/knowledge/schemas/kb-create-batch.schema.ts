@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { Sensitivity, WRITABLE_NOTE_KINDS } from '@/commons/enums'
+import { Sensitivity, ShareAccess, WRITABLE_NOTE_KINDS } from '@/commons/enums'
 
 const batchNoteSchema = z.object({
   area: z.string().min(1).max(40).describe('Area key this note belongs to'),
@@ -19,6 +19,11 @@ const batchNoteSchema = z.object({
   body: z.string().max(2_000_000).describe('Markdown content. Use [[Title or alias]] for internal links'),
   sensitivity: z.nativeEnum(Sensitivity).optional(),
   visible_to: z.array(z.string().min(1).max(40)).max(50).optional(),
+  shared_with: z
+    .array(z.object({ user: z.string().min(1).max(320), access: z.nativeEnum(ShareAccess) }))
+    .max(100)
+    .optional()
+    .describe('Individual users (email or id) granted read or write access'),
 })
 
 export const kbCreateBatchSchema = {

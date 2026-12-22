@@ -4,9 +4,19 @@ import { FilterQuery, Model, Types } from 'mongoose'
 import { Note, NoteDocument, Outlink } from './note.schema'
 import { ContentStatus, NoteKind, Sensitivity } from '@/commons/enums'
 
+/**
+ * Who is reading, as the scope filter needs it. `all` is for tenant admins: they read every note
+ * of the tenant, confidential ones included, so the filter drops the visibility clause entirely.
+ */
+export interface NoteReader {
+  areas: string[]
+  userId: string
+  all?: boolean
+}
+
 export interface NoteSearchFilter {
   tenant: string
-  areas: string[]
+  reader: NoteReader
   query: string
   area?: string
   limit?: number
@@ -29,11 +39,11 @@ export interface ListOptions {
 }
 
 /** Projection covering everything the permission checks and link metadata need — never the body. */
-export const NOTE_REFERENCE_FIELDS = 'tenant area slug title sensitivity visible_to'
+export const NOTE_REFERENCE_FIELDS = 'tenant area slug title sensitivity visible_to created_by shared_with'
 
 /** Note fields the workspace map needs: identity, permissions and connections, without any content. */
 const NOTE_MAP_FIELDS =
-  'tenant area slug title kind parent aliases sensitivity visible_to version updated_at updated_by outlinks unresolved'
+  'tenant area slug title kind parent aliases sensitivity visible_to created_by shared_with version updated_at updated_by outlinks unresolved'
 
 @Injectable()
 export class NoteRepository {
@@ -43,18 +53,23 @@ export class NoteRepository {
   ) {}
 
   /**
-   * Notes the user may read, by area membership or by sensitivity (design doc §3.1).
-   * Single source of truth for search, list and listDetailed.
+   * Notes the user may read, by area membership, by sensitivity or by an individual grant
+   * (design doc §3.1). Single source of truth for search, list and listDetailed, and the query
+   * twin of PermissionService.canViewScope — the two must change together.
    */
-  private scopeFilter(tenant: string, areas: string[], area?: string): FilterQuery<Note> {
-    const filter: FilterQuery<Note> = {
-      tenant,
-      status: ContentStatus.ACTIVE,
-      $or: [
-        { area: { $in: areas } },
+  private scopeFilter(tenant: string, reader: NoteReader, area?: string): FilterQuery<Note> {
+    const filter: FilterQuery<Note> = { tenant, status: ContentStatus.ACTIVE }
+    if (!reader.all) {
+      const userId = Types.ObjectId.isValid(reader.userId) ? new Types.ObjectId(reader.userId) : null
+      filter.$or = [
+        // Area membership opens everything in the area except confidential notes.
+        { area: { $in: reader.areas }, sensitivity: { $ne: Sensitivity.CONFIDENTIAL } },
         { sensitivity: Sensitivity.PUBLIC_ORG },
-        { sensitivity: Sensitivity.INTERNAL_AREA, visible_to: { $in: areas } },
-      ],
+        { sensitivity: Sensitivity.INTERNAL_AREA, visible_to: { $in: reader.areas } },
+        ...(userId
+          ? [{ sensitivity: Sensitivity.CONFIDENTIAL, created_by: userId }, { 'shared_with.user': userId }]
+          : []),
+      ]
     }
     if (area) filter.area = area
     return filter
@@ -112,20 +127,20 @@ export class NoteRepository {
 
   /** Full-text search with permission pre-filter (design doc §3.1) */
   async search(filter: NoteSearchFilter): Promise<NoteDocument[]> {
-    const { tenant, areas, query, area, limit = 10 } = filter
+    const { tenant, reader, query, area, limit = 10 } = filter
 
     return this.model
-      .find({ ...this.scopeFilter(tenant, areas, area), $text: { $search: query } }, { score: { $meta: 'textScore' } })
+      .find({ ...this.scopeFilter(tenant, reader, area), $text: { $search: query } }, { score: { $meta: 'textScore' } })
       .sort({ score: { $meta: 'textScore' } })
       .limit(limit)
-      .select('tenant area slug title sensitivity headings')
+      .select('tenant area slug title sensitivity created_by shared_with headings')
       .exec()
   }
 
   /** List notes metadata with permission pre-filter */
-  async list(tenant: string, areas: string[], options: ListOptions = {}): Promise<NoteDocument[]> {
+  async list(tenant: string, reader: NoteReader, options: ListOptions = {}): Promise<NoteDocument[]> {
     const { area, limit = 50, kind, parent, orphans } = options
-    const filter = this.scopeFilter(tenant, areas, area)
+    const filter = this.scopeFilter(tenant, reader, area)
     if (kind) filter.kind = kind
     if (parent) filter.parent = parent
     // Notes predating the `parent` field have no key at all, hence the $in rather than a null match.
@@ -133,7 +148,7 @@ export class NoteRepository {
     return this.model
       .find(filter)
       .limit(limit)
-      .select('tenant area slug title kind parent sensitivity visible_to version updated_at')
+      .select('tenant area slug title kind parent sensitivity visible_to created_by shared_with version updated_at')
       .exec()
   }
 
@@ -150,7 +165,7 @@ export class NoteRepository {
         status: ContentStatus.ACTIVE,
         parent: { $in: [null, ''] },
       })
-      .select('tenant area slug title kind parent sensitivity visible_to')
+      .select('tenant area slug title kind parent sensitivity visible_to created_by shared_with')
       .sort({ title: 1 })
       .exec()
   }
@@ -160,10 +175,10 @@ export class NoteRepository {
    * requested: without them the payload stays roughly two orders of magnitude smaller and the
    * service can skip per-note link redaction entirely. Redaction is applied in the service.
    */
-  async listDetailed(tenant: string, areas: string[], options: ListDetailedOptions = {}): Promise<NoteDocument[]> {
+  async listDetailed(tenant: string, reader: NoteReader, options: ListDetailedOptions = {}): Promise<NoteDocument[]> {
     const { area, limit = 200, includeBody = false } = options
     return this.model
-      .find(this.scopeFilter(tenant, areas, area))
+      .find(this.scopeFilter(tenant, reader, area))
       .sort({ updated_at: -1 })
       .limit(limit)
       .select(includeBody ? `${NOTE_MAP_FIELDS} body` : NOTE_MAP_FIELDS)
@@ -171,17 +186,17 @@ export class NoteRepository {
   }
 
   /** Total readable notes, used to tell the client when a listing was cut short. */
-  async countInScope(tenant: string, areas: string[], area?: string): Promise<number> {
-    return this.model.countDocuments(this.scopeFilter(tenant, areas, area)).exec()
+  async countInScope(tenant: string, reader: NoteReader, area?: string): Promise<number> {
+    return this.model.countDocuments(this.scopeFilter(tenant, reader, area)).exec()
   }
 
   /** Notes per area without loading a single document. */
-  async countByArea(tenant: string, areas: string[]): Promise<Record<string, number>> {
+  async countByArea(tenant: string, reader: NoteReader): Promise<Record<string, number>> {
     const rows = await this.model
       .aggregate<{
         _id: string
         count: number
-      }>([{ $match: this.scopeFilter(tenant, areas) }, { $group: { _id: '$area', count: { $sum: 1 } } }])
+      }>([{ $match: this.scopeFilter(tenant, reader) }, { $group: { _id: '$area', count: { $sum: 1 } } }])
       .exec()
     return Object.fromEntries(rows.map((row) => [row._id, row.count]))
   }

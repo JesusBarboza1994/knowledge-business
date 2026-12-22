@@ -40,6 +40,14 @@ export class Asset {
   @Prop({ type: [String], default: [] })
   visible_to: string[]
 
+  /**
+   * Users who may read this asset individually: the owners and `shared_with` users of the notes
+   * that embed it (and the uploader of a confidential asset). Like sensitivity, it only grows —
+   * it is what lets a confidential note's owner, or a user it was shared with, see its images.
+   */
+  @Prop({ type: [Types.ObjectId], default: [] })
+  viewers: Types.ObjectId[]
+
   /** Opaque S3 key. Keeps the model independent of the storage backend and of the bucket layout. */
   @Prop({ required: true })
   storage_key: string

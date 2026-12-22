@@ -29,6 +29,10 @@ export class NoteVersion {
   @Prop({ type: [String], default: [] })
   visible_to: string[]
 
+  /** Snapshot of the individual grants, so the history also shows who changed access and how. */
+  @Prop({ type: [{ _id: false, user: Types.ObjectId, access: String }], default: [] })
+  shared_with: { user: Types.ObjectId; access: string }[]
+
   @Prop({ type: Types.ObjectId })
   edited_by: Types.ObjectId
 }

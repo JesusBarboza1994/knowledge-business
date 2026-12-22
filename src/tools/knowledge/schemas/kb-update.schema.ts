@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { Sensitivity, WRITABLE_NOTE_KINDS } from '@/commons/enums'
+import { Sensitivity, ShareAccess, WRITABLE_NOTE_KINDS } from '@/commons/enums'
 
 export const kbUpdateSchema = {
   id: z.string().describe('Note id'),
@@ -19,4 +19,10 @@ export const kbUpdateSchema = {
     .describe('Title or slug of the main note this note should hang from. Pass null to detach it.'),
   sensitivity: z.nativeEnum(Sensitivity).optional(),
   visible_to: z.array(z.string()).optional(),
+  shared_with: z
+    .array(z.object({ user: z.string().describe('User email (or id)'), access: z.nativeEnum(ShareAccess) }))
+    .optional()
+    .describe(
+      'Individual users granted access on top of the sensitivity. With sensitivity "confidential" only the creator, these users and tenant admins can reach the note. Replaces the whole list; only the owner or a tenant admin can change it.',
+    ),
 }
