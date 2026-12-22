@@ -36,6 +36,13 @@ export enum ShareAccess {
   WRITE = 'write',
 }
 
+/** Lifecycle of a request to be granted access to a note. */
+export enum AccessRequestStatus {
+  PENDING = 'pending',
+  APPROVED = 'approved',
+  REJECTED = 'rejected',
+}
+
 /**
  * NOTE — regular knowledge note. Hangs from a MAIN note via `parent`.
  * MAIN — a main branch of the area: a top-level subject the index lists by default.

@@ -1175,7 +1175,14 @@ export class KnowledgeService {
   async update(id: string, patch: UpdateNotePatch, baseVersion: number, user: UserProfile): Promise<NoteDocument> {
     const note = await this.noteRepository.findById(user.tenant, id)
     if (!note) throw new NotFoundException()
-    if (!this.permissionService.canEdit(user, note)) throw new ForbiddenException()
+    // An access-only patch (granting a share, approving a request) is the administrator's call and
+    // must not also demand write access: an owner may only hold read on the area.
+    const touchesContent =
+      patch.body !== undefined || patch.title !== undefined || patch.kind !== undefined || patch.parent !== undefined
+    const allowed = touchesContent
+      ? this.permissionService.canEdit(user, note)
+      : this.permissionService.canEdit(user, note) || this.permissionService.canAdminister(user, note)
+    if (!allowed) throw new ForbiddenException()
     if (note.version !== baseVersion) throw new ConflictException('Version conflict — reload and retry')
 
     const { kind, parent, sensitivity, visible_to, shared_with, ...rest } = patch
