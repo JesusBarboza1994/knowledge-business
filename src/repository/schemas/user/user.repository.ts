@@ -42,6 +42,27 @@ export class UserRepository {
     return this.model.findOne({ tenant, _id: new Types.ObjectId(id) }).exec()
   }
 
+  /** Any status: authorship must still resolve to a name after a user is deactivated. */
+  async findByIds(tenant: string, ids: string[]): Promise<UserDocument[]> {
+    const objectIds = ids.filter((id) => Types.ObjectId.isValid(id)).map((id) => new Types.ObjectId(id))
+    if (objectIds.length === 0) return []
+    return this.model
+      .find({ tenant, _id: { $in: objectIds } })
+      .select('name email status')
+      .exec()
+  }
+
+  /** Active members matching a name or email fragment — the directory behind the share picker. */
+  async searchActive(tenant: string, query: string, limit = 20): Promise<UserDocument[]> {
+    const filter: Record<string, unknown> = { tenant, status: UserStatus.ACTIVE }
+    const term = query.trim()
+    if (term) {
+      const pattern = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+      filter.$or = [{ name: pattern }, { email: pattern }]
+    }
+    return this.model.find(filter).select('name email').sort({ name: 1, email: 1 }).limit(limit).exec()
+  }
+
   async updateById(tenant: string, id: string, data: Partial<User>): Promise<UserDocument | null> {
     return this.model.findOneAndUpdate({ tenant, _id: new Types.ObjectId(id) }, { $set: data }, { new: true }).exec()
   }

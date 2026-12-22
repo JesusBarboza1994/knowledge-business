@@ -7,7 +7,8 @@ import {
   NotFoundException,
 } from '@nestjs/common'
 import { Types } from 'mongoose'
-import { NOTE_REFERENCE_FIELDS, NoteRepository } from '@/repository/schemas/note/note.repository'
+import { NOTE_REFERENCE_FIELDS, NoteReader, NoteRepository } from '@/repository/schemas/note/note.repository'
+import { UserRepository } from '@/repository/schemas/user/user.repository'
 import { NoteVersionRepository } from '@/repository/schemas/note-version/note-version.repository'
 import { AreaRepository } from '@/repository/schemas/area/area.repository'
 import { AreaDocument } from '@/repository/schemas/area/area.schema'
@@ -18,6 +19,8 @@ import {
   LinkDirection,
   NoteKind,
   Sensitivity,
+  ShareAccess,
+  UserStatus,
   WRITABLE_NOTE_KINDS,
   isSystemKind,
 } from '@/commons/enums'
@@ -26,7 +29,7 @@ import { ParserService } from './parser.service'
 import { NameIndexService, Edge } from './name-index.service'
 import { AssetService } from './asset.service'
 import { EditOperation, applyEdits } from './note-edit.util'
-import { Note, NoteDocument, Outlink } from '@/repository/schemas/note/note.schema'
+import { Note, NoteDocument, NoteShare, Outlink } from '@/repository/schemas/note/note.schema'
 import { OrganizationRepository } from '@/repository/schemas/organization/organization.repository'
 
 function normalizeSlug(title: string): string {
@@ -63,12 +66,26 @@ Entry format: \`- {YYYY-MM-DD} {INGEST|LINT|NOTE}: {short description}\`
 `
 }
 
+/** An individual grant as callers send it: `user` is a user id or an email of the same tenant. */
+export interface ShareInput {
+  user: string
+  access: ShareAccess | string
+}
+
+/** A user as the client sees them in authorship and sharing fields. */
+export interface PersonRef {
+  id: string
+  name?: string
+  email?: string
+}
+
 export interface CreateNoteData {
   area: string
   title: string
   body: string
   sensitivity?: string
   visible_to?: string[]
+  shared_with?: ShareInput[]
   kind?: NoteKind
   /** Title, slug or alias of the MAIN note this one hangs from. */
   parent?: string | null
@@ -95,6 +112,8 @@ export interface UpdateNotePatch {
   title?: string
   sensitivity?: string
   visible_to?: string[]
+  /** Replaces the whole list of individual grants. Owner, tenant admins (and area managers off confidential). */
+  shared_with?: ShareInput[]
   /** Promote a note to a main branch, or demote it back. Never index/log. */
   kind?: NoteKind
   /** Reattach under another MAIN note; null detaches it. */
@@ -105,6 +124,13 @@ export interface MoveNotePatch {
   area?: string
   sensitivity?: string
   visible_to?: string[]
+}
+
+/** Fields that decide who can reach a note, as already resolved and normalized for storage. */
+interface AccessPatch {
+  sensitivity?: string
+  visible_to?: string[]
+  shared_with?: NoteShare[]
 }
 
 export interface GetNoteOptions {
@@ -150,22 +176,18 @@ export class KnowledgeService {
     private readonly nameIndexService: NameIndexService,
     private readonly organizationRepository: OrganizationRepository,
     private readonly assetService: AssetService,
+    private readonly userRepository: UserRepository,
   ) {}
 
   // ─── READ ────────────────────────────────────────────────────────────────
 
-  /** Areas the user can read from. Tenant admins see every area of their tenant. */
-  private async resolveReadableAreas(user: UserProfile): Promise<string[]> {
-    if (isTenantAdmin(user)) {
-      const allAreas = await this.areaRepository.findAllByTenant(user.tenant)
-      return allAreas.map((a) => a.key)
-    }
-    return readableAreas(user)
+  /** The reader as the scope filter sees it. Tenant admins read every note of their tenant. */
+  private resolveReader(user: UserProfile): NoteReader {
+    return { areas: readableAreas(user), userId: user.id, all: isTenantAdmin(user) }
   }
 
   async search(query: string, user: UserProfile, limit = 10, area?: string): Promise<NoteDocument[]> {
-    const areas = await this.resolveReadableAreas(user)
-    return this.noteRepository.search({ tenant: user.tenant, areas, query, limit, area })
+    return this.noteRepository.search({ tenant: user.tenant, reader: this.resolveReader(user), query, limit, area })
   }
 
   /**
@@ -287,7 +309,48 @@ export class KnowledgeService {
     const selected = options.heading ? this.extractHeadingSection(body, options.heading) : body
     if (selected === null) throw new NotFoundException(`Heading not found: ${options.heading}`)
 
-    return this.serializeNote(note, selected, options, body.length, user, referencesById)
+    const people = await this.peopleById(user.tenant, [
+      note.updated_by,
+      note.created_by,
+      ...(note.shared_with ?? []).map((share) => share.user),
+    ])
+    return this.serializeNote(note, selected, options, body.length, user, referencesById, people)
+  }
+
+  /**
+   * Resolves user ids to display names in one query, so authorship and history show who did
+   * something rather than an opaque id. Users that no longer exist come back id-only.
+   */
+  private async peopleById(
+    tenant: string,
+    ids: Array<Types.ObjectId | string | null | undefined>,
+  ): Promise<Map<string, PersonRef>> {
+    const unique = [...new Set(ids.filter((id): id is Types.ObjectId | string => !!id).map((id) => id.toString()))]
+    if (unique.length === 0) return new Map()
+    const users = await this.userRepository.findByIds(tenant, unique)
+    return new Map(users.map((u) => [u._id.toString(), { id: u._id.toString(), name: u.name, email: u.email }]))
+  }
+
+  private personRef(id: Types.ObjectId | string | null | undefined, people: Map<string, PersonRef>): PersonRef | null {
+    if (!id) return null
+    const key = id.toString()
+    return people.get(key) ?? { id: key }
+  }
+
+  private sharesFor(note: { shared_with?: NoteShare[] }, people: Map<string, PersonRef>) {
+    return (note.shared_with ?? []).map((share) => ({
+      user: this.personRef(share.user, people),
+      access: share.access,
+    }))
+  }
+
+  /**
+   * Members of the tenant a note can be shared with. Open to every member — not only admins — so
+   * a note owner can pick a colleague; it exposes names and emails only, never roles or areas.
+   */
+  async searchPeople(user: UserProfile, query = '', limit = 20): Promise<PersonRef[]> {
+    const users = await this.userRepository.searchActive(user.tenant, query, limit)
+    return users.map((u) => ({ id: u._id.toString(), name: u.name, email: u.email }))
   }
 
   private serializeNote(
@@ -297,6 +360,7 @@ export class KnowledgeService {
     fullBodyLength: number,
     user: UserProfile,
     referencesById: Map<string, NoteDocument>,
+    people: Map<string, PersonRef> = new Map(),
   ): Record<string, unknown> {
     const raw = note.toObject() as unknown as Record<string, unknown>
     const { body: _body, blocks, __v: _versionKey, ...rest } = raw
@@ -304,7 +368,13 @@ export class KnowledgeService {
     const metadata = {
       ...rest,
       id: note._id.toString(),
-      updated_by: note.updated_by?.toString(),
+      updated_by: this.personRef(note.updated_by, people),
+      created_by: this.personRef(note.created_by, people),
+      shared_with: this.sharesFor(note, people),
+      permissions: {
+        can_edit: this.permissionService.canEdit(user, note),
+        can_admin: this.permissionService.canAdminister(user, note),
+      },
       outlinks: this.outlinksFor(note, user, referencesById),
     }
 
@@ -460,8 +530,7 @@ export class KnowledgeService {
   }
 
   async list(user: UserProfile, filter: ListFilter = {}): Promise<NoteDocument[]> {
-    const areas = await this.resolveReadableAreas(user)
-    return this.noteRepository.list(user.tenant, areas, { ...filter, limit: filter.limit ?? 50 })
+    return this.noteRepository.list(user.tenant, this.resolveReader(user), { ...filter, limit: filter.limit ?? 50 })
   }
 
   /**
@@ -471,11 +540,11 @@ export class KnowledgeService {
    */
   async listDetailed(user: UserProfile, options: ListNotesOptions = {}): Promise<ListNotesResult> {
     const { area, limit = 200, includeBody = false } = options
-    const areas = await this.resolveReadableAreas(user)
+    const reader = this.resolveReader(user)
 
     const [notes, total] = await Promise.all([
-      this.noteRepository.listDetailed(user.tenant, areas, { area, limit, includeBody }),
-      this.noteRepository.countInScope(user.tenant, areas, area),
+      this.noteRepository.listDetailed(user.tenant, reader, { area, limit, includeBody }),
+      this.noteRepository.countInScope(user.tenant, reader, area),
     ])
     const visible = notes.filter((note) => this.permissionService.canView(user, note))
 
@@ -523,14 +592,21 @@ export class KnowledgeService {
       : []
     const denied = this.deniedIds(targets, user)
 
+    // One lookup for every author and grantee across the whole history.
+    const people = await this.peopleById(
+      user.tenant,
+      uniqueVersions.flatMap((version) => [version.edited_by, ...(version.shared_with ?? []).map((s) => s.user)]),
+    )
+
     return uniqueVersions.map((version) => ({
       version: version.version,
       title: version.title,
       body: this.redactBodyWith(version.body ?? '', idByName, denied),
       sensitivity: version.sensitivity,
       visible_to: version.visible_to,
+      shared_with: this.sharesFor(version, people),
       edited_at: version.edited_at,
-      edited_by: version.edited_by?.toString(),
+      edited_by: this.personRef(version.edited_by, people),
     }))
   }
 
@@ -580,6 +656,8 @@ export class KnowledgeService {
       ...(body === undefined ? {} : { body }),
       sensitivity: note.sensitivity,
       visible_to: note.visible_to,
+      created_by: note.created_by?.toString() ?? null,
+      shared_with: (note.shared_with ?? []).map((share) => ({ user: share.user.toString(), access: share.access })),
       version: note.version,
       updated_at: note.updated_at,
       updated_by: note.updated_by?.toString(),
@@ -678,8 +756,104 @@ export class KnowledgeService {
     if (!areaDoc) throw new NotFoundException(errorBody(ErrorCode.AREA_NOT_FOUND, `Area not found: ${data.area}`))
     const sensitivity = data.sensitivity ?? areaDoc.default_sensitivity ?? Sensitivity.PUBLIC_ORG
     const parent = await this.resolveParent(data.parent, normalizeSlug(data.title), user.tenant)
+    const shared_with = await this.resolveShares(user.tenant, data.shared_with, user.id)
 
-    return this.insertNote({ ...data, sensitivity, parent }, user)
+    return this.insertNote({ ...data, sensitivity, parent, shared_with }, user)
+  }
+
+  // ─── ACCESS ──────────────────────────────────────────────────────────────
+
+  /**
+   * Turns caller grants (user id or email) into stored ones. Every grantee must be an active user
+   * of the same tenant — a typo must fail loudly rather than silently share with nobody. The owner
+   * is dropped (they already hold every right) and a user listed twice keeps the stronger grant.
+   */
+  private async resolveShares(
+    tenant: string,
+    shares: ShareInput[] | undefined,
+    ownerId?: string | null,
+  ): Promise<NoteShare[]> {
+    if (!shares?.length) return []
+    for (const share of shares) {
+      if (share.access !== ShareAccess.READ && share.access !== ShareAccess.WRITE) {
+        throw new BadRequestException(`Invalid share access "${share.access}" — use "read" or "write"`)
+      }
+    }
+
+    const refs = [...new Set(shares.map((share) => share.user.trim().toLowerCase()))]
+    const ids = refs.filter((ref) => Types.ObjectId.isValid(ref) && !ref.includes('@'))
+    const emails = refs.filter((ref) => !ids.includes(ref))
+    const found = [
+      ...(ids.length ? await this.userRepository.findByIds(tenant, ids) : []),
+      ...(await Promise.all(emails.map((email) => this.userRepository.findByEmail(tenant, email)))).filter(
+        (u): u is NonNullable<typeof u> => !!u,
+      ),
+    ].filter((u) => u.status === UserStatus.ACTIVE)
+
+    const byRef = new Map<string, Types.ObjectId>()
+    for (const u of found) {
+      byRef.set(u._id.toString(), u._id)
+      byRef.set(u.email.toLowerCase(), u._id)
+    }
+    const missing = refs.filter((ref) => !byRef.has(ref))
+    if (missing.length) {
+      throw new BadRequestException(`Cannot share with unknown or inactive users: ${missing.join(', ')}`)
+    }
+
+    const access = new Map<string, NoteShare>()
+    for (const share of shares) {
+      const userId = byRef.get(share.user.trim().toLowerCase())!
+      if (ownerId && userId.toString() === ownerId.toString()) continue
+      const current = access.get(userId.toString())
+      if (current?.access === ShareAccess.WRITE) continue
+      access.set(userId.toString(), { user: userId, access: share.access })
+    }
+    return [...access.values()]
+  }
+
+  /**
+   * Drops the access fields a patch sends unchanged. The editor resends sensitivity and grants on
+   * every autosave; without this, a collaborator saving a typo fix would look like an access
+   * change and be refused.
+   */
+  private effectiveAccessChange(note: NoteDocument, patch: AccessPatch): AccessPatch {
+    const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((value) => b.includes(value))
+    const grants = (list: NoteShare[] = []) => list.map((share) => `${share.user.toString()}:${share.access}`)
+    const change: AccessPatch = {}
+    if (patch.sensitivity !== undefined && patch.sensitivity !== note.sensitivity)
+      change.sensitivity = patch.sensitivity
+    if (patch.visible_to !== undefined && !sameSet(patch.visible_to, note.visible_to ?? [])) {
+      change.visible_to = patch.visible_to
+    }
+    if (patch.shared_with !== undefined && !sameSet(grants(patch.shared_with), grants(note.shared_with))) {
+      change.shared_with = patch.shared_with
+    }
+    return change
+  }
+
+  /**
+   * Who may change who can reach a note. Granting individual access, entering or leaving
+   * confidential, and any reclassification of a confidential note are the owner's call (or a
+   * tenant admin's — or an area manager's while the note is not confidential). Ordinary
+   * sensitivity edits between public and internal stay with whoever can edit the note.
+   */
+  private assertAccessChangeAllowed(user: UserProfile, note: NoteDocument, change: AccessPatch, movesArea = false) {
+    const wasConfidential = note.sensitivity === Sensitivity.CONFIDENTIAL
+    const becomesConfidential = change.sensitivity === Sensitivity.CONFIDENTIAL
+    const touchesSharing = change.shared_with !== undefined
+    const togglesConfidential = change.sensitivity !== undefined && wasConfidential !== becomesConfidential
+    const reclassifiesConfidential =
+      wasConfidential && (change.sensitivity !== undefined || change.visible_to !== undefined || movesArea)
+
+    if (becomesConfidential && isSystemKind(note.kind)) {
+      throw new BadRequestException('System notes (index/log) cannot be confidential')
+    }
+    if (
+      (touchesSharing || togglesConfidential || reclassifiesConfidential) &&
+      !this.permissionService.canAdminister(user, note)
+    ) {
+      throw new ForbiddenException('Only the note owner or a tenant admin can change who can access this note')
+    }
   }
 
   async createBatch(data: BatchCreateNoteData[], user: UserProfile): Promise<BatchCreateResult> {
@@ -696,7 +870,11 @@ export class KnowledgeService {
       areas.set(areaKey, area)
     }
 
-    const drafts = data.map((note) => {
+    const sharesByIndex = await Promise.all(
+      data.map((note) => this.resolveShares(user.tenant, note.shared_with, user.id)),
+    )
+
+    const drafts = data.map((note, index) => {
       this.assertWritableKind(note.kind, note.title)
       const slug = normalizeSlug(note.slug ?? note.title)
       if (!slug) throw new BadRequestException(`Cannot derive a slug for note "${note.title}"`)
@@ -709,6 +887,7 @@ export class KnowledgeService {
         kind: note.kind ?? NoteKind.NOTE,
         parsed: this.parserService.parse(note.body),
         sensitivity: note.sensitivity ?? areas.get(note.area)?.default_sensitivity ?? Sensitivity.PUBLIC_ORG,
+        shared_with: sharesByIndex[index],
       }
     })
 
@@ -806,6 +985,8 @@ export class KnowledgeService {
         body: draft.data.body,
         sensitivity: draft.sensitivity,
         visible_to: draft.data.visible_to ?? [],
+        created_by: new Types.ObjectId(user.id),
+        shared_with: draft.shared_with,
         headings: draft.parsed.headings,
         blocks: draft.parsed.blocks,
         outlinks,
@@ -828,6 +1009,7 @@ export class KnowledgeService {
           body: note.body,
           sensitivity: note.sensitivity,
           visible_to: note.visible_to,
+          shared_with: note.shared_with ?? [],
           edited_by: new Types.ObjectId(user.id),
         })),
       )
@@ -885,11 +1067,12 @@ export class KnowledgeService {
    * ensureAreaScaffold() uses it to create system pages (index/log) on behalf of the system.
    */
   private async insertNote(
-    data: Omit<CreateNoteData, 'kind' | 'parent'> & {
+    data: Omit<CreateNoteData, 'kind' | 'parent' | 'shared_with'> & {
       sensitivity: string
       slug?: string
       kind?: string
       parent?: string | null
+      shared_with?: NoteShare[]
     },
     user: UserProfile,
   ): Promise<NoteDocument> {
@@ -931,6 +1114,8 @@ export class KnowledgeService {
       body: data.body,
       sensitivity: data.sensitivity,
       visible_to: data.visible_to ?? [],
+      created_by: new Types.ObjectId(user.id),
+      shared_with: data.shared_with ?? [],
       headings: parsed.headings,
       blocks: parsed.blocks,
       outlinks,
@@ -948,6 +1133,7 @@ export class KnowledgeService {
       body: note.body,
       sensitivity: note.sensitivity,
       visible_to: note.visible_to,
+      shared_with: note.shared_with ?? [],
       edited_by: new Types.ObjectId(user.id),
     })
 
@@ -992,12 +1178,28 @@ export class KnowledgeService {
     if (!this.permissionService.canEdit(user, note)) throw new ForbiddenException()
     if (note.version !== baseVersion) throw new ConflictException('Version conflict — reload and retry')
 
-    const { kind, parent, ...rest } = patch
+    const { kind, parent, sensitivity, visible_to, shared_with, ...rest } = patch
+
+    const access = this.effectiveAccessChange(note, {
+      sensitivity,
+      visible_to,
+      shared_with:
+        shared_with === undefined
+          ? undefined
+          : await this.resolveShares(user.tenant, shared_with, note.created_by?.toString()),
+    })
+    this.assertAccessChangeAllowed(user, note, access)
 
     const updateData: Partial<Note> = {
       ...rest,
+      ...access,
       version: note.version + 1,
       updated_by: new Types.ObjectId(user.id),
+    }
+    // A note predating ownership gets one the moment it turns confidential: whoever locks it
+    // down keeps it, instead of it becoming reachable by tenant admins only.
+    if (access.sensitivity === Sensitivity.CONFIDENTIAL && !note.created_by) {
+      updateData.created_by = new Types.ObjectId(user.id)
     }
 
     /**
@@ -1062,6 +1264,7 @@ export class KnowledgeService {
       body: updated.body,
       sensitivity: updated.sensitivity,
       visible_to: updated.visible_to,
+      shared_with: updated.shared_with ?? [],
       edited_by: new Types.ObjectId(user.id),
     })
 
@@ -1111,12 +1314,20 @@ export class KnowledgeService {
     if (!this.permissionService.canEdit(user, note)) throw new ForbiddenException()
     if (note.version !== baseVersion) throw new ConflictException('Version conflict — reload and retry')
 
+    const access = this.effectiveAccessChange(note, { sensitivity: patch.sensitivity, visible_to: patch.visible_to })
+    const movesArea = patch.area !== undefined && patch.area !== note.area
+    this.assertAccessChangeAllowed(user, note, access, movesArea)
+
     const updateData: Partial<Note> = {
+      ...access,
       version: note.version + 1,
       updated_by: new Types.ObjectId(user.id),
     }
+    if (access.sensitivity === Sensitivity.CONFIDENTIAL && !note.created_by) {
+      updateData.created_by = new Types.ObjectId(user.id)
+    }
 
-    if (patch.area !== undefined && patch.area !== note.area) {
+    if (movesArea && patch.area !== undefined) {
       if (isSystemKind(note.kind)) throw new ForbiddenException('System notes cannot be moved between areas')
       const target = await this.areaRepository.findByKey(user.tenant, patch.area)
       if (!target) throw new NotFoundException(errorBody(ErrorCode.AREA_NOT_FOUND, `Area not found: ${patch.area}`))
@@ -1125,9 +1336,6 @@ export class KnowledgeService {
       }
       updateData.area = target.key
     }
-
-    if (patch.sensitivity !== undefined) updateData.sensitivity = patch.sensitivity
-    if (patch.visible_to !== undefined) updateData.visible_to = patch.visible_to
 
     const updated = await this.noteRepository.update(user.tenant, id, updateData)
     if (!updated) throw new NotFoundException()
@@ -1140,8 +1348,17 @@ export class KnowledgeService {
       body: updated.body,
       sensitivity: updated.sensitivity,
       visible_to: updated.visible_to,
+      shared_with: updated.shared_with ?? [],
       edited_by: new Types.ObjectId(user.id),
     })
+
+    // A move can tighten visibility; the images it embeds must follow.
+    if (movesArea || Object.keys(access).length > 0) {
+      await this.assetService.syncNoteUsage(
+        updated,
+        this.parserService.parse(updated.body ?? '').assets.map((asset) => asset.id),
+      )
+    }
 
     return updated
   }
@@ -1167,10 +1384,7 @@ export class KnowledgeService {
     const accessibleAreas = isTenantAdmin(user) ? allAreas : allAreas.filter((a) => readableAreas(user).includes(a.key))
 
     // Counted in Mongo: loading documents to count them capped every area at the page size.
-    const counts = await this.noteRepository.countByArea(
-      user.tenant,
-      accessibleAreas.map((a) => a.key),
-    )
+    const counts = await this.noteRepository.countByArea(user.tenant, this.resolveReader(user))
 
     const note_counts: Record<string, number> = {}
     for (const area of accessibleAreas) {
@@ -1223,8 +1437,12 @@ export class KnowledgeService {
   }> {
     const note = await this.noteRepository.findById(user.tenant, id)
     if (!note) throw new NotFoundException()
-    if (!this.permissionService.canManage(user, note.area)) {
-      throw new ForbiddenException('Manage access is required to delete notes')
+    if (!this.permissionService.canDelete(user, note)) {
+      throw new ForbiddenException(
+        note.sensitivity === Sensitivity.CONFIDENTIAL
+          ? 'Only the owner or a tenant admin can delete a confidential note'
+          : 'Manage access is required to delete notes',
+      )
     }
     if (isSystemKind(note.kind)) throw new ForbiddenException('System notes cannot be deleted')
     if (note.version !== baseVersion) throw new ConflictException('Version conflict')

@@ -137,6 +137,9 @@ export class AssetService {
       height,
       uploaded_by: new Types.ObjectId(user.id),
       areas: [area],
+      // A confidential upload is invisible to the area, so its uploader must be able to see it
+      // until the note that embeds it is saved and adds its own readers.
+      viewers: data.sensitivity === Sensitivity.CONFIDENTIAL ? [new Types.ObjectId(user.id)] : [],
     })
 
     return this.toSummary(asset)
@@ -155,12 +158,28 @@ export class AssetService {
    * source of truth and the sweep script can rebuild this layer from it.
    */
   async syncNoteUsage(
-    note: { _id: Types.ObjectId; tenant: string; area: string; sensitivity: string; visible_to?: string[] },
+    note: {
+      _id: Types.ObjectId
+      tenant: string
+      area: string
+      sensitivity: string
+      visible_to?: string[]
+      created_by?: Types.ObjectId | null
+      shared_with?: { user: Types.ObjectId }[]
+    },
     assetIds: string[],
   ): Promise<void> {
     try {
       await this.assetRepository.syncUsage(note.tenant, note._id, assetIds, note.area)
       if (assetIds.length === 0) return
+
+      // Everyone the note admits individually must also see its images. The owner only matters on
+      // a confidential note: anywhere else they already reach the asset through the area.
+      const viewers = [
+        ...(note.sensitivity === Sensitivity.CONFIDENTIAL && note.created_by ? [note.created_by] : []),
+        ...(note.shared_with ?? []).map((share) => share.user),
+      ]
+      if (viewers.length > 0) await this.assetRepository.addViewers(note.tenant, assetIds, viewers)
 
       const noteRank = SENSITIVITY_RANK[note.sensitivity] ?? 0
       const assets = await this.assetRepository.findByIds(note.tenant, assetIds)
@@ -228,10 +247,16 @@ export class AssetService {
   }
 
   async list(user: UserProfile, area?: string, limit?: number): Promise<AssetSummary[]> {
-    const areas = isTenantAdmin(user)
+    const admin = isTenantAdmin(user)
+    const areas = admin
       ? (await this.areaRepository.findAllByTenant(user.tenant)).map((item) => item.key)
       : readableAreas(user)
-    const assets = await this.assetRepository.list(user.tenant, areas, { area, limit })
+    const assets = await this.assetRepository.list(user.tenant, areas, {
+      area,
+      limit,
+      // Confidential assets are listed only to their individual viewers — not to the whole area.
+      viewer: admin ? undefined : user.id,
+    })
     return assets.map((asset) => this.toSummary(asset))
   }
 
@@ -287,6 +312,7 @@ export class AssetService {
       areas: effectiveAreas(asset),
       sensitivity: asset.sensitivity,
       visible_to: asset.visible_to,
+      viewers: asset.viewers,
     })
     if (!authorized) throw new ForbiddenException()
     return asset

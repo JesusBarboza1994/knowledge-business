@@ -7,6 +7,7 @@ import {
   DeleteNoteQueryDto,
   LinkQueryDto,
   ListNotesQueryDto,
+  PeopleQueryDto,
   SearchNotesQueryDto,
   UpdateNoteHttpDto,
 } from './dto/knowledge-http.dto'
@@ -27,6 +28,12 @@ export class KnowledgeController {
       limit: query.limit,
       includeBody: query.include.includes('body'),
     })
+  }
+
+  /** Directory for the share picker: active members of the caller's organization. */
+  @Get('people')
+  people(@CurrentUser() user: UserProfile, @Query() query: PeopleQueryDto) {
+    return this.knowledgeService.searchPeople(user, query.q, query.limit)
   }
 
   @Get('search')

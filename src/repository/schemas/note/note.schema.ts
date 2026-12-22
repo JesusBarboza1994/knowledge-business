@@ -28,6 +28,12 @@ export class Unresolved {
   source_block: string
 }
 
+/** A per-user grant. Kept as a subdocument so one indexed path (`shared_with.user`) answers "shared with me". */
+export class NoteShare {
+  user: Types.ObjectId
+  access: string
+}
+
 export type NoteDocument = HydratedDocument<Note>
 
 @Schema({ collection: 'notes', timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' } })
@@ -74,6 +80,21 @@ export class Note {
   @Prop({ type: [String], default: [] })
   visible_to: string[]
 
+  /**
+   * Owner of the note. On a confidential note it is the only member-level user who can see,
+   * edit and administer it. Missing on notes created before ownership existed (see the
+   * backfill script); those can only be administered by tenant admins or area managers.
+   */
+  @Prop({ type: Types.ObjectId })
+  created_by?: Types.ObjectId
+
+  /** Users granted access individually, on top of whatever the sensitivity allows. */
+  @Prop({
+    type: [{ _id: false, user: { type: Types.ObjectId, required: true }, access: { type: String, required: true } }],
+    default: [],
+  })
+  shared_with: NoteShare[]
+
   // Derived layer (regenerated on every create/update)
   @Prop({ type: [Object], default: [] })
   headings: Heading[]
@@ -117,6 +138,8 @@ NoteSchema.index({ tenant: 1, aliases: 1 })
 NoteSchema.index({ tenant: 1, area: 1, sensitivity: 1 })
 NoteSchema.index({ tenant: 1, area: 1, kind: 1 })
 NoteSchema.index({ tenant: 1, parent: 1 })
+NoteSchema.index({ tenant: 1, 'shared_with.user': 1 })
+NoteSchema.index({ tenant: 1, created_by: 1 })
 NoteSchema.index({ tenant: 1, 'outlinks.target_id': 1 })
 NoteSchema.index({ tenant: 1, 'unresolved.name': 1 })
 NoteSchema.index(
