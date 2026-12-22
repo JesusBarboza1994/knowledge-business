@@ -731,6 +731,21 @@ describe('KnowledgeService confidencialidad y compartir', () => {
     await expect(service.get(existing.slug, manager)).rejects.toThrow()
   })
 
+  it('el creador con solo lectura en el área puede compartir, pero no editar el contenido', async () => {
+    const reader: UserProfile = { ...owner, memberships: [{ area: 'develop', access: AreaAccess.READ }] }
+    const existing = note({ created_by: new Types.ObjectId(reader.id), shared_with: [], version: 2 })
+    const { service, noteRepository } = buildForAccess(existing)
+
+    await service.update(
+      existing._id.toString(),
+      { shared_with: [{ user: colleague._id.toString(), access: ShareAccess.READ }] },
+      2,
+      reader,
+    )
+    expect(noteRepository.update).toHaveBeenCalled()
+    await expect(service.update(existing._id.toString(), { body: 'x' }, 2, reader)).rejects.toThrow()
+  })
+
   it('el historial muestra el nombre de quien editó, no solo su id', async () => {
     const existing = confidential()
     const { service, noteVersionRepository } = buildForAccess(existing)

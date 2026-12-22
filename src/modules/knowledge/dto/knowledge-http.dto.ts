@@ -88,6 +88,21 @@ export class PeopleQueryDto extends createZodDto(
   }),
 ) {}
 
+export class RequestAccessDto extends createZodDto(
+  z.object({
+    access: z.nativeEnum(ShareAccess).default(ShareAccess.READ),
+    message: z.string().max(500).optional(),
+  }),
+) {}
+
+export class DecideAccessRequestDto extends createZodDto(
+  z.object({
+    approve: z.boolean(),
+    /** Grant a different level than requested (e.g. read when edit was asked). */
+    access: z.nativeEnum(ShareAccess).optional(),
+  }),
+) {}
+
 export class ListAssetsQueryDto extends createZodDto(
   z.object({
     area: z.string().optional(),

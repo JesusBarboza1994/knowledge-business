@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common'
 import { InjectModel } from '@nestjs/mongoose'
 import { Model } from 'mongoose'
 import { User, UserDocument } from './user.schema'
-import { UserStatus } from '@/commons/enums'
+import { AreaAccess, UserRole, UserStatus } from '@/commons/enums'
 import { Types } from 'mongoose'
 
 @Injectable()
@@ -61,6 +61,24 @@ export class UserRepository {
       filter.$or = [{ name: pattern }, { email: pattern }]
     }
     return this.model.find(filter).select('name email').sort({ name: 1, email: 1 }).limit(limit).exec()
+  }
+
+  /**
+   * Who can approve access to a note of `area`: its managers (when the note is not confidential)
+   * and, as a fallback, the tenant admins. Active users only — an email to nobody is a lost request.
+   */
+  async findAreaManagers(tenant: string, area: string): Promise<UserDocument[]> {
+    return this.model
+      .find({ tenant, status: UserStatus.ACTIVE, memberships: { $elemMatch: { area, access: AreaAccess.MANAGE } } })
+      .select('name email')
+      .exec()
+  }
+
+  async findTenantAdmins(tenant: string): Promise<UserDocument[]> {
+    return this.model
+      .find({ tenant, status: UserStatus.ACTIVE, role: { $in: [UserRole.ADMIN, UserRole.SUPERADMIN] } })
+      .select('name email')
+      .exec()
   }
 
   async updateById(tenant: string, id: string, data: Partial<User>): Promise<UserDocument | null> {

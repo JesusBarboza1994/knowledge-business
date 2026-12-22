@@ -14,6 +14,8 @@ import { Asset, AssetSchema } from './schemas/asset/asset.schema'
 import { AssetRepository } from './schemas/asset/asset.repository'
 import { AuthToken, AuthTokenSchema } from './schemas/auth-token/auth-token.schema'
 import { AuthTokenRepository } from './schemas/auth-token/auth-token.repository'
+import { AccessRequest, AccessRequestSchema } from './schemas/access-request/access-request.schema'
+import { AccessRequestRepository } from './schemas/access-request/access-request.repository'
 
 @Module({
   imports: [
@@ -25,6 +27,7 @@ import { AuthTokenRepository } from './schemas/auth-token/auth-token.repository'
       { name: NoteVersion.name, schema: NoteVersionSchema },
       { name: Asset.name, schema: AssetSchema },
       { name: AuthToken.name, schema: AuthTokenSchema },
+      { name: AccessRequest.name, schema: AccessRequestSchema },
     ]),
   ],
   providers: [
@@ -35,6 +38,7 @@ import { AuthTokenRepository } from './schemas/auth-token/auth-token.repository'
     NoteVersionRepository,
     AssetRepository,
     AuthTokenRepository,
+    AccessRequestRepository,
   ],
   exports: [
     OrganizationRepository,
@@ -44,6 +48,7 @@ import { AuthTokenRepository } from './schemas/auth-token/auth-token.repository'
     NoteVersionRepository,
     AssetRepository,
     AuthTokenRepository,
+    AccessRequestRepository,
   ],
 })
 export class RepositoryModule {}
